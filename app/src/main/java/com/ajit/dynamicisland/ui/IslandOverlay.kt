@@ -1293,3 +1293,105 @@ class IslandOverlay(
         }
     }
 }
+```kotlin
+// ... existing code ...
+import android.media.AudioManager
+import android.os.PowerManager
+import android.provider.Settings
+// ... existing code ...
+    fun attach() {
+        if (attached) return
+        geo = computeGeo()
+        if (geo.isLeftCutout) {
+            // Asymmetric left-cutout layout: [camera hole gap] -> [icon/art] -> [title/info]
+            compactRow.addView(compactGap, LinearLayout.LayoutParams(geo.camGap, 1))
+            compactRow.addView(compactLeft, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            compactRow.addView(compactRight, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        } else {
+            compactRow.addView(compactLeft, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            compactRow.addView(compactGap, LinearLayout.LayoutParams(geo.camGap, 1))
+            compactRow.addView(compactRight, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        }
+        pill.addView(compactRow, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+// ... existing code ...
+    private fun hiddenByEnvironment(): Boolean {
+        // Step aside automatically when Power Saving Mode is active to preserve standby battery.
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        if (pm?.isPowerSaveMode == true) {
+            IslandDebug.hiddenReason = "power save mode"
+            return true
+        }
+        val landscape = ctx.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (landscape && prefs.hideLandscape) { IslandDebug.hiddenReason = "landscape"; return true }
+// ... existing code ...
+    private fun setBubble(a: IslandActivity?) {
+        val size = geo.compactH
+        if (a == null) {
+            bubble.isVisible = false; bubbleW = 0
+            (leftSpacer.layoutParams as LinearLayout.LayoutParams).width = 0
+        } else {
+            bubbleCircle.removeAllViews()
+            val inner = size - dp(10)
+            bubbleCircle.addView(binder.bubbleIcon(a, inner), FrameLayout.LayoutParams(inner, inner, Gravity.CENTER))
+            val badge = com.ajit.dynamicisland.core.IslandStack.badge(stack.hidden)
+            bubbleBadge.text = badge ?: ""
+            bubbleBadge.isVisible = badge != null
+            bubbleBadge.minWidth = dp(14)
+            bubbleBadge.setPadding(dp(3), 0, dp(3), 0)
+            bubble.contentDescription = com.ajit.dynamicisland.core.IslandStack.bubbleDescription(a.title, stack.hidden)
+            bubble.isVisible = true
+            (bubble.layoutParams as LinearLayout.LayoutParams).apply { width = size; height = size }
+            bubbleW = size + dp(6)
+            // On left-corner punch-holes, never push the pill away from the camera lens.
+            (leftSpacer.layoutParams as LinearLayout.LayoutParams).width = if (geo.isLeftCutout) 0 else bubbleW
+        }
+        leftSpacer.requestLayout()
+    }
+// ... existing code ...
+    private fun applyLook(a: IslandActivity?, idle: Boolean = false) {
+        if (idle) {
+            // Must match the camera hole exactly: pure opaque black (or red while calibrating).
+            pillBg.setColor(if (prefs.calibrate) 0xCCFF3B30.toInt() else Color.BLACK)
+            pillBg.setStroke(0, Color.TRANSPARENT)
+            return
+        }
+        val p = palette
+        val alpha = (255 * prefs.opacity * p.bgAlpha).roundToInt().coerceIn(40, 255)
+        val col = (alpha shl 24) or (p.bg and 0x00FFFFFF)
+        pillBg.setColor(col)
+        when {
+            a?.kind == Kind.MEDIA -> pillBg.setStroke(dp(1.5f), (a.accent and 0x00FFFFFF) or (0xCC shl 24))
+            prefs.outline -> pillBg.setStroke(dp(1.5f), ((a?.accent ?: p.fg) and 0x00FFFFFF) or (0x99 shl 24))
+            p.stroke != 0 -> pillBg.setStroke(dp(1f), p.stroke)
+            // Subtle 1dp glass rim so the pill stands out cleanly on PLS LCD screens.
+            else -> pillBg.setStroke(dp(1f), 0x26FFFFFF)
+        }
+        (bubbleCircle.background as? GradientDrawable)?.setColor(col)
+    }
+// ... existing code ...
+        animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            // Snappy 280 ms curve tuned for 60Hz Exynos 850 + 0.5x animation scale.
+            duration = (280 / prefs.animSpeed).roundToInt().toLong()
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener {
+// ... existing code ...
+    private val gestures = object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent) = true
+
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            val act = primary
+            if (mode == Mode.COMPACT && act?.kind == Kind.MEDIA) {
+                media(act, ContentBinder.MediaCmd.TOGGLE)
+                return true
+            }
+            return false
+        }
+
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+// ... existing code ...
+    private fun rescheduleCollapse(ms: Long = 15_000) {
+        handler.removeCallbacks(collapseRunnable)
+        handler.postDelayed(collapseRunnable, a11yTimeout(ms))
+    }
+// ... existing code ...
+```
