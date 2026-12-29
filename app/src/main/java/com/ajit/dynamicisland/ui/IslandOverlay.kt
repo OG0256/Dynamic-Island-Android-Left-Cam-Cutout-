@@ -1,4 +1,3 @@
-```kotlin
 package com.ajit.dynamicisland.ui
 
 import android.accessibilityservice.AccessibilityService
@@ -1791,4 +1790,3 @@ class IslandOverlay(
         }
     }
 }
-```
