@@ -18,3 +18,5 @@ Music, calls, timers, message previews with quick reply, live updates, and more�
 ​3. Extract the .zip file, uninstall any previous version if needed, and install the .apk.
 ​4. Enable Accessibility service and Notification access, then set Battery → Unrestricted.
 ​Build from source
+<!-- GEN:features -->
+<!-- /GEN:features -->
