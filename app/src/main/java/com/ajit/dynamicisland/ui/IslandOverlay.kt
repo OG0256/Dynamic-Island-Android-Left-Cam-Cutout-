@@ -1,24 +1,14 @@
+```kotlin
 package com.ajit.dynamicisland.ui
 
 import android.accessibilityservice.AccessibilityService
 import android.animation.ValueAnimator
-import android.app.NotificationManager
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.media.AudioManager
-import android.provider.Settings
-import android.view.KeyEvent
-import androidx.core.content.ContextCompat
-import com.ajit.dynamicisland.core.Colors
-import com.ajit.dynamicisland.core.NotificationParser
-import com.ajit.dynamicisland.core.inbox.InboxEntry
-import com.ajit.dynamicisland.core.inbox.InboxStore
-import com.ajit.dynamicisland.core.tools.ToolCatalog
-import com.ajit.dynamicisland.core.modules.ModuleRegistry
-import com.ajit.dynamicisland.core.tools.ToolLayout
 import android.app.ActivityOptions
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -26,13 +16,17 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.ContextThemeWrapper
 import android.view.Display
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -42,39 +36,53 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import androidx.core.animation.doOnEnd
+import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import com.ajit.dynamicisland.R
+import com.ajit.dynamicisland.core.Colors
 import com.ajit.dynamicisland.core.IslandAction
-import com.ajit.dynamicisland.core.IslandDebug
 import com.ajit.dynamicisland.core.IslandActivity
+import com.ajit.dynamicisland.core.IslandDebug
 import com.ajit.dynamicisland.core.IslandRepository
 import com.ajit.dynamicisland.core.IslandTools
 import com.ajit.dynamicisland.core.Kind
+import com.ajit.dynamicisland.core.NotificationParser
 import com.ajit.dynamicisland.core.Prefs
+import com.ajit.dynamicisland.core.inbox.InboxEntry
+import com.ajit.dynamicisland.core.inbox.InboxStore
+import com.ajit.dynamicisland.core.modules.ModuleRegistry
+import com.ajit.dynamicisland.core.tools.ToolCatalog
+import com.ajit.dynamicisland.core.tools.ToolLayout
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
  * The island itself: a black pill drawn around the punch-hole camera that morphs between
- * IDLE (just the pill), COMPACT (icon left of the camera, info right of it) and EXPANDED
- * (a full card with controls). Lives in a TYPE_ACCESSIBILITY_OVERLAY window, so it draws
- * above the status bar, the lock screen and full-screen apps without "draw over apps".
+ * IDLE (just the pill), COMPACT (icon + info beside the camera) and EXPANDED
+ * (a full card with controls). Custom-tuned for left-corner punch-hole devices (Galaxy A21s).
  */
 class IslandOverlay(
     base: Context,
     private val prefs: Prefs,
-    /** Runs an AccessibilityService global action (screenshot, lock, recents…). */
     private val globalAction: (Int) -> Boolean,
 ) : ContentBinder.Host {
 
     enum class Mode { HIDDEN, IDLE, COMPACT, EXPANDED }
 
     private data class Geo(
-        val screenW: Int, val screenH: Int, val cx: Int, val top: Int,
-        val idleW: Int, val idleH: Int, val camGap: Int, val expandedW: Int,
-        /** Height of the compact pill; the idle pill is just the camera hole. */
-        val compactH: Int, val compactW: Int,
+        val screenW: Int,
+        val screenH: Int,
+        val cx: Int,
+        val top: Int,
+        val idleW: Int,
+        val idleH: Int,
+        val camGap: Int,
+        val expandedW: Int,
+        val compactH: Int,
+        val compactW: Int,
+        val isLeftCutout: Boolean,
+        val leftAnchorX: Int,
     )
 
     companion object {
@@ -82,7 +90,6 @@ class IslandOverlay(
         const val DIGEST_ID = "sys:digest"
         const val REPLY_LABEL = "Suggest replies"
         const val INBOX_ID = "__inbox"
-        /** Long-press the circle: every running activity in a list. */
         const val STACK_ID = "__stack"
         fun isPanel(id: String?) = id == TOOLS_ID || id == INBOX_ID || id == STACK_ID
     }
@@ -105,7 +112,7 @@ class IslandOverlay(
     private val pill = FrameLayout(ctx).apply {
         background = pillBg
         clipToOutline = true
-        contentDescription = "Dynamic Island"
+        contentDescription = "Left Island"
     }
     private val compactRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
     private val compactLeft = FrameLayout(ctx)
@@ -113,7 +120,6 @@ class IslandOverlay(
     private val compactRight = FrameLayout(ctx)
     private val expandedHost = FrameLayout(ctx)
     private val privacyDot = View(ctx)
-    /** The small circle beside the island (second activity), with a "+N" badge when more are running. */
     private val bubble = FrameLayout(ctx).apply { clipChildren = false; clipToPadding = false; isLongClickable = true }
     private val bubbleCircle = FrameLayout(ctx).apply { background = circle(Color.BLACK); clipToOutline = true }
     private val bubbleBadge = android.widget.TextView(ctx).apply {
@@ -124,18 +130,6 @@ class IslandOverlay(
         isVisible = false
     }
 
-    /**
-     * The island is drawn in one window and touched through another (issues #3 and #5).
-     *
-     * The drawing window never moves sideways: it is centred on the camera and only its height changes,
-     * from the top. Android applies a window's new position before the island has redrawn at the new size,
-     * so when one window was moved and resized on every expand and collapse, the old picture showed for a
-     * frame in the wrong place: the island jumped sideways and back ("shiver", flicker). It takes no touches,
-     * so the wide window doesn't block the status bar around the island.
-     *
-     * The touch window is invisible and covers exactly what the island shows (as the single window did);
-     * it hands every touch and hover (TalkBack) to the drawing window's views.
-     */
     private val params = WindowManager.LayoutParams(
         1, 1,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -152,7 +146,6 @@ class IslandOverlay(
         softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
     }
 
-    /** Invisible, sized and placed like the island; passes its touches to the island's views. */
     private val touchView = View(ctx).apply {
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     }
@@ -174,14 +167,12 @@ class IslandOverlay(
     // ---- state
     private var attached = false
     private var touchAttached = false
-    /** What each window was last given, so an update that changes nothing doesn't make Android lay it out again. */
     private var drawApplied = ""
     private var touchApplied = ""
     private val rootLoc = IntArray(2)
     private lateinit var geo: Geo
     private var mode = Mode.HIDDEN
     private var lastKey = ""
-    /** What was last drawn, so an update that changes nothing visible doesn't rebuild the island (issue #2). */
     private var lastSig = ""
     private var curW = 0
     private var curH = 0
@@ -202,7 +193,6 @@ class IslandOverlay(
     private var inputFor: String? = null
     private var primary: IslandActivity? = null
     private var secondary: IslandActivity? = null
-    /** All visible activities, how many are behind the badge, and what was running last refresh. */
     private var stack: com.ajit.dynamicisland.core.IslandStack<IslandActivity> = com.ajit.dynamicisland.core.IslandStack(null, null, 0, emptyList())
     private var previousIds: Set<String> = emptySet()
     private val tickers = mutableListOf<() -> Unit>()
@@ -220,9 +210,16 @@ class IslandOverlay(
     fun attach() {
         if (attached) return
         geo = computeGeo()
-        compactRow.addView(compactLeft, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-        compactRow.addView(compactGap, LinearLayout.LayoutParams(geo.camGap, 1))
-        compactRow.addView(compactRight, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        if (geo.isLeftCutout) {
+            // Asymmetric left-cutout layout: [camera hole gap] -> [icon/art] -> [title/info]
+            compactRow.addView(compactGap, LinearLayout.LayoutParams(geo.camGap, 1))
+            compactRow.addView(compactLeft, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            compactRow.addView(compactRight, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        } else {
+            compactRow.addView(compactLeft, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            compactRow.addView(compactGap, LinearLayout.LayoutParams(geo.camGap, 1))
+            compactRow.addView(compactRight, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        }
         pill.addView(compactRow, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         pill.addView(expandedHost, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         privacyDot.background = circle(Color.GREEN)
@@ -241,11 +238,9 @@ class IslandOverlay(
             detector.onTouchEvent(e)
             true
         }
-        // Tap the circle: it becomes the island, and the next running activity moves into the circle.
         bubble.setOnClickListener {
             secondary?.let { preferredId = it.id; haptic(); refresh() }
         }
-        // Touch and hold: all running activities in a list (the only way to reach a fourth one quickly).
         bubble.setOnLongClickListener {
             if (stack.count > 1) { haptic(); expand(STACK_ID) }
             true
@@ -258,11 +253,7 @@ class IslandOverlay(
             forward(e, hover = false)
             true
         }
-        // TalkBack's explore-by-touch arrives as hover events in the touch window.
         touchView.setOnHoverListener { _, e -> forward(e, hover = true) }
-        // Hide while an app is full-screen (status bar hidden): videos, games, camera.
-        // Some ROMs (HyperOS) never report the status bar as visible to an overlay window, which
-        // would hide the island forever. So only trust "hidden" after we've seen it visible once.
         root.setOnApplyWindowInsetsListener { v, insets ->
             val sbVisible = insets.isVisible(WindowInsets.Type.statusBars())
             if (sbVisible) seenStatusBar = true
@@ -286,7 +277,6 @@ class IslandOverlay(
             wm.addView(touchView, touchParams)
             touchAttached = true
         } catch (e: Exception) {
-            // Without the touch window, let the drawing window take touches itself so the island still works.
             IslandDebug.overlayAttached = "yes (touch window FAILED: ${e.javaClass.simpleName}: ${e.message})"
             root.setOnTouchListener { _, ev ->
                 if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE && mode == Mode.EXPANDED && input == null) collapse()
@@ -331,11 +321,6 @@ class IslandOverlay(
         return if (h in dp(16)..dp(64)) h else dp(28)
     }
 
-    /**
-     * Size everything from what the system reports, so the island adapts to the phone, its
-     * camera hole and the "Display size" setting. OEM cutout rects are sanity-checked: HyperOS
-     * often pads the cutout to the full status-bar height, which made the old pill a big block.
-     */
     private fun computeGeo(): Geo {
         val bounds = wm.maximumWindowMetrics.bounds
         val sw = bounds.width(); val sh = bounds.height()
@@ -347,26 +332,24 @@ class IslandOverlay(
                 ?.minByOrNull { abs(it.centerX() - sw / 2) }
         } catch (e: Exception) { null }
 
-        // A punch hole is round: its real diameter is the smaller side of the (possibly padded) rect.
         val maxCam = (sbH * 0.6f).roundToInt()
         val camD = (cut?.let { minOf(it.width(), it.height()) }?.takeIf { it >= dp(5) } ?: (sbH * 0.5f).roundToInt())
             .coerceAtMost(maxCam)
         val cx = cut?.centerX() ?: (sw / 2)
         val camCy = if (cut != null && cut.height() <= cut.width() * 1.3f) cut.centerY() else (cut?.let { it.top + camD / 2 } ?: (sbH / 2))
 
-        // Resting island = exactly the camera hole (black on black → invisible). Fine-tune with holeAdjust.
+        val isLeftCutout = cut != null && cut.left < (sw / 4)
+        val leftAnchorX = if (isLeftCutout) (cut!!.left).coerceAtLeast(dp(6)) else 0
+
         val idle = (camD + prefs.holeAdjust).coerceAtLeast(dp(4))
         val baseH = (camD + dp(10)).coerceIn(dp(20), (sbH * 0.95f).roundToInt().coerceAtLeast(dp(20)))
-        // The compact pill always goes around the camera hole: at least 1 dp of black on each side (issue #3).
         val compactH = (baseH * prefs.heightScale).roundToInt().coerceAtLeast(idle + dp(2))
         val compactW = ((compactH * 2.6f) * prefs.widthScale).roundToInt().coerceAtLeast(camD + dp(14))
-        // The window's top is the compact pill's top; smaller shapes are centred on the camera inside it.
         val top = max(0, camCy - compactH / 2)
-        IslandDebug.geometry = "statusBar=${sbH}px cutout=${cut?.toShortString() ?: "none"} cam=${camD}px idle=${idle}px compact=${compactW}x${compactH}px"
-        // Pop-up width (Settings → Look → Pop-ups): narrow, standard (today's) or wide.
+        IslandDebug.geometry = "statusBar=${sbH}px cutout=${cut?.toShortString() ?: "none"} left=$isLeftCutout cam=${camD}px idle=${idle}px compact=${compactW}x${compactH}px"
         val expandedW = when (prefs.popupWidth) { 0 -> (sw * 0.84f).roundToInt(); 2 -> sw - dp(6); else -> sw - dp(16) }
         binder.expandedScale = if (prefs.popupLargeText) 1.18f else 1f
-        return Geo(sw, sh, cx, top, idle, idle, camD + dp(10), expandedW, compactH, compactW)
+        return Geo(sw, sh, cx, top, idle, idle, camD + dp(10), expandedW, compactH, compactW, isLeftCutout, leftAnchorX)
     }
 
     // ------------------------------------------------------------------ state machine
@@ -381,10 +364,14 @@ class IslandOverlay(
     }
 
     private fun hiddenByEnvironment(): Boolean {
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        if (pm?.isPowerSaveMode == true) {
+            IslandDebug.hiddenReason = "power save mode"
+            return true
+        }
         val landscape = ctx.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         if (landscape && prefs.hideLandscape) { IslandDebug.hiddenReason = "landscape"; return true }
         if (statusBarHidden && prefs.hideFullscreen && expandedId == null) {
-            // Still show calls even in full screen.
             val hide = IslandRepository.activities.value.values.none { it.kind == Kind.CALL && isVisible(it) }
             IslandDebug.hiddenReason = if (hide) "full-screen app" else "-"
             return hide
@@ -395,11 +382,10 @@ class IslandOverlay(
 
     fun refresh(force: Boolean = false) {
         if (!attached) return
-        if (input != null && !force) return // don't rebuild while the user is typing
+        if (input != null && !force) return
         val visible = IslandRepository.activities.value.values
             .filter { isVisible(it) }
             .sortedWith(compareByDescending<IslandActivity> { it.priority }.thenByDescending { it.updatedAt }.thenBy { it.id })
-        // A new call takes the island back from whatever the user switched to.
         preferredId = com.ajit.dynamicisland.core.IslandStack.keepPreferred(preferredId, visible, previousIds, { it.id }, { it.kind == Kind.CALL })
         previousIds = visible.mapTo(HashSet()) { it.id }
         stack = com.ajit.dynamicisland.core.IslandStack.arrange(visible, preferredId) { it.id }
@@ -407,7 +393,6 @@ class IslandOverlay(
         secondary = stack.bubble
         if (expandedId == STACK_ID && stack.count < 2) expandedId = null
 
-        // A sticky peek (incoming call) closes as soon as it is no longer a peek (answered / ended).
         stickyPeekId?.let { id ->
             val a = visible.firstOrNull { it.id == id }
             if (a == null || !a.peek) { stickyPeekId = null; if (expandedId == id) expandedId = null }
@@ -452,11 +437,10 @@ class IslandOverlay(
         }
         root.visibility = View.VISIBLE
         setTouchable(true)
-        pill.contentDescription = a?.let { "${it.title}. ${it.text ?: ""}" } ?: "Dynamic Island"
+        pill.contentDescription = a?.let { "${it.title}. ${it.text ?: ""}" } ?: "Left Island"
 
         when (target) {
             Mode.IDLE -> if (prefs.idleStyle == com.ajit.dynamicisland.core.IdleInfo.Style.INFO && !prefs.calibrate) {
-                // Info pill (2.4): one item left and one right of the camera, kept current every second.
                 expandedHost.isVisible = false
                 compactRow.isVisible = true
                 privacyDot.isVisible = privacy
@@ -476,7 +460,6 @@ class IslandOverlay(
                 privacyDot.isVisible = privacy
                 setBubble(null)
                 applyLook(null, idle = true)
-                // Grows out of the camera hole only when there's a camera/mic dot to show.
                 if (privacy) animateTo(g.compactH * 2, g.compactH, pillRadius(g.compactH))
                 else animateTo(g.idleW, g.idleH, g.idleH / 2f)
             }
@@ -546,22 +529,16 @@ class IslandOverlay(
             bubble.isVisible = true
             (bubble.layoutParams as LinearLayout.LayoutParams).apply { width = size; height = size }
             bubbleW = size + dp(6)
-            (leftSpacer.layoutParams as LinearLayout.LayoutParams).width = bubbleW
+            (leftSpacer.layoutParams as LinearLayout.LayoutParams).width = if (geo.isLeftCutout) 0 else bubbleW
         }
         leftSpacer.requestLayout()
     }
 
-    /** Everything about an activity that changes how it looks (not its Drawable objects, which are new on every post). */
     private fun sigOf(a: IslandActivity?): String = if (a == null) "-" else listOf(
         a.id, a.kind, a.title, a.text, a.compactText, a.progress, a.indeterminate, a.chronoBase, a.countDown, a.incoming, a.isPlaying,
         a.accent, a.image?.let { imageSig(it) }, a.actions.joinToString(",") { it.title }, hideContent(a),
     ).joinToString("¦")
 
-    /**
-     * Apps send a new copy of the same picture with every update, and each copy has a new generationId, so
-     * the island used to rebuild every second for a recorder or a download (issue #3). Compare a few pixels
-     * instead; hardware bitmaps can't be read, so those fall back to the old id.
-     */
     private fun imageSig(b: android.graphics.Bitmap): String = try {
         var h = 17
         for (i in 0 until 4) for (j in 0 until 4) {
@@ -576,7 +553,6 @@ class IslandOverlay(
 
     private var idleKey = ""
 
-    /** Rebuild the two items only when what they say changes (the ticker runs twice a second). */
     private fun bindInfoPill() {
         val now = idleNow()
         val l = com.ajit.dynamicisland.core.IdleInfo.cell(prefs.idleLeft, now)
@@ -613,7 +589,6 @@ class IslandOverlay(
     }
 
     private var unreadAt = 0L
-    /** The unread count lives in the encrypted inbox: read it off the main thread, at most every 20 s. */
     private fun refreshUnread(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - unreadAt < 20_000) return
@@ -625,12 +600,10 @@ class IslandOverlay(
 
     private fun pillRadius(h: Int) = h / 2f * prefs.roundness
 
-    /** Colour, transparency and optional accent outline chosen in settings. */
     override val palette get() = Themes.byId(prefs.theme)
 
     private fun applyLook(a: IslandActivity?, idle: Boolean = false) {
         if (idle) {
-            // Must match the camera hole exactly: pure opaque black (or red while calibrating).
             pillBg.setColor(if (prefs.calibrate) 0xCCFF3B30.toInt() else Color.BLACK)
             pillBg.setStroke(0, Color.TRANSPARENT)
             return
@@ -640,9 +613,10 @@ class IslandOverlay(
         val col = (alpha shl 24) or (p.bg and 0x00FFFFFF)
         pillBg.setColor(col)
         when {
+            a?.kind == Kind.MEDIA -> pillBg.setStroke(dp(1.5f), (a.accent and 0x00FFFFFF) or (0xCC shl 24))
             prefs.outline -> pillBg.setStroke(dp(1.5f), ((a?.accent ?: p.fg) and 0x00FFFFFF) or (0x99 shl 24))
             p.stroke != 0 -> pillBg.setStroke(dp(1f), p.stroke)
-            else -> pillBg.setStroke(0, Color.TRANSPARENT)
+            else -> pillBg.setStroke(dp(1f), 0x26FFFFFF)
         }
         (bubbleCircle.background as? GradientDrawable)?.setColor(col)
     }
@@ -666,9 +640,8 @@ class IslandOverlay(
         val slack = dp(24)
         setWindow(max(fw, w) + slack, max(fh, h) + slack)
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = (560 / prefs.animSpeed).roundToInt().toLong()
-            // Reduced motion: no springy overshoot, just a short straight resize.
-            interpolator = if (reducedMotion()) android.view.animation.DecelerateInterpolator() else SpringInterpolator()
+            duration = (280 / prefs.animSpeed).roundToInt().toLong()
+            interpolator = android.view.animation.DecelerateInterpolator()
             addUpdateListener {
                 val t = it.animatedValue as Float
                 curW = (fw + (w - fw) * t).roundToInt().coerceAtLeast(1)
@@ -687,29 +660,36 @@ class IslandOverlay(
 
     private fun setWindow(pillW: Int, pillH: Int) {
         if (!attached) return
-        val c = geo.cx + dp(prefs.offsetX)
         val h = max(pillH, geo.compactH)
         val y = geo.top + dp(prefs.offsetY)
-        // Drawing window: centred on the camera and at least as wide as the screen (so nothing on screen is
-        // cut off), with a width that never changes: it never moves sideways; only its height changes, from
-        // the top. With the camera in the middle it is exactly the screen (x = 0).
-        val w = pillW + bubbleW * 2
-        val half = max(c, geo.screenW - c).coerceAtLeast(1)
-        // (If the touch window couldn't be added, the drawing window takes touches, so keep it island-sized.)
-        params.width = if (touchAttached) half * 2 else w
-        params.x = if (touchAttached) c - half else c - w / 2
+        val w = pillW + if (geo.isLeftCutout) bubbleW else bubbleW * 2
+
+        val targetX = when {
+            mode == Mode.EXPANDED -> ((geo.screenW - w) / 2).coerceAtLeast(dp(8))
+            geo.isLeftCutout -> geo.leftAnchorX + dp(prefs.offsetX)
+            else -> (geo.cx + dp(prefs.offsetX)) - w / 2
+        }
+
+        if (touchAttached) {
+            params.width = geo.screenW
+            params.x = 0
+        } else {
+            params.width = w
+            params.x = targetX
+        }
         params.height = h
         params.y = y
+        root.gravity = Gravity.TOP or if (geo.isLeftCutout && mode != Mode.EXPANDED) Gravity.START else Gravity.CENTER_HORIZONTAL
+        root.setPadding(if (geo.isLeftCutout && mode != Mode.EXPANDED && touchAttached) targetX else 0, 0, 0, 0)
         applyWindow(root, params, touch = false)
-        // Touch window: exactly what the island shows, like the single window before 2.4.2.
+
         touchParams.width = w
         touchParams.height = h
-        touchParams.x = c - w / 2
+        touchParams.x = targetX
         touchParams.y = y
         if (touchAttached) applyWindow(touchView, touchParams, touch = true)
     }
 
-    /** The touch window takes touches only while the island shows (the drawing window never does, unless it's alone). */
     private fun setTouchable(on: Boolean) {
         val lp = if (touchAttached) touchParams else params
         lp.flags = if (on) lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv() else lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -724,11 +704,6 @@ class IslandOverlay(
         } catch (_: Exception) {}
     }
 
-    /**
-     * Hands a touch (or TalkBack hover) from the touch window to the island's views. rawX - x is where Android
-     * had the touch window for this very event, so the island gets the right spot even while the touch window
-     * is being resized mid-gesture.
-     */
     private fun forward(e: MotionEvent, hover: Boolean): Boolean {
         if (!attached) return false
         root.getLocationOnScreen(rootLoc)
@@ -744,7 +719,7 @@ class IslandOverlay(
 
     private fun fadeIn(v: View) {
         v.alpha = 0f
-        v.animate().alpha(1f).setStartDelay(140).setDuration(220).start()
+        v.animate().alpha(1f).setStartDelay(100).setDuration(180).start()
     }
 
     private fun startTicking() {
@@ -759,11 +734,19 @@ class IslandOverlay(
     private val gestures = object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
 
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            val act = primary
+            if (mode == Mode.COMPACT && act?.kind == Kind.MEDIA) {
+                media(act, ContentBinder.MediaCmd.TOGGLE)
+                return true
+            }
+            return false
+        }
+
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             when (mode) {
                 Mode.IDLE -> if (dismissed.isNotEmpty()) { dismissed.clear(); haptic(); refresh() } else bounce()
                 Mode.COMPACT -> primary?.let {
-                    // "Preview first": show the full content in the island; tap again (or Open) to go to the app.
                     if (prefs.tapPreview && it.kind != Kind.TOOL) { haptic(); expand(it.id) } else open(it)
                 }
                 Mode.EXPANDED -> {
@@ -788,23 +771,22 @@ class IslandOverlay(
 
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
             if (abs(velocityY) > abs(velocityX)) {
-                if (velocityY > 0) { // swipe down = expand
+                if (velocityY > 0) {
                     when (mode) {
                         Mode.COMPACT -> primary?.let { expand(it.id) }
                         Mode.IDLE -> if (prefs.inboxEnabled) openInboxPanel() else expand(TOOLS_ID)
                         else -> Unit
                     }
-                } else { // swipe up = collapse / dismiss
+                } else {
                     when (mode) {
                         Mode.EXPANDED -> if (input == null) collapse()
                         Mode.COMPACT -> primary?.let { dismissed[it.id] = it.contentHash; haptic(); refresh() }
                         else -> Unit
                     }
                 }
-            } else { // swipe sideways = dismiss the animation back to the pill (activity keeps running, like iOS)
+            } else {
                 when (mode) {
                     Mode.EXPANDED -> if (expandedId == TOOLS_ID && input == null) {
-                        // Swipe between tool pages.
                         val pages = ToolLayout.pages(prefs.tools, prefs.toolsPerPage).size
                         if (pages > 1) { toolsPage = (toolsPage + (if (velocityX < 0) 1 else pages - 1)) % pages; haptic(); rescheduleCollapse(); lastKey = ""; lastSig = ""; refresh() }
                         else collapse()
@@ -819,8 +801,8 @@ class IslandOverlay(
 
     private fun bounce() {
         if (reducedMotion()) return
-        pill.animate().scaleX(1.08f).scaleY(1.08f).setDuration(110).withEndAction {
-            pill.animate().scaleX(1f).scaleY(1f).setInterpolator(SpringInterpolator()).setDuration(400).start()
+        pill.animate().scaleX(1.08f).scaleY(1.08f).setDuration(90).withEndAction {
+            pill.animate().scaleX(1f).scaleY(1f).setInterpolator(android.view.animation.DecelerateInterpolator()).setDuration(220).start()
         }.start()
     }
 
@@ -831,19 +813,17 @@ class IslandOverlay(
         refresh()
     }
 
-    private fun rescheduleCollapse(ms: Long = 10_000) {
+    private fun rescheduleCollapse(ms: Long = 15_000) {
         handler.removeCallbacks(collapseRunnable)
         handler.postDelayed(collapseRunnable, a11yTimeout(ms))
     }
 
-    /** HIG: minimise time-boxed UI. Honour Android's "Time to take action" accessibility setting. */
     private fun a11yTimeout(ms: Long): Long = try {
         ctx.getSystemService(android.view.accessibility.AccessibilityManager::class.java)
             ?.getRecommendedTimeoutMillis(ms.toInt(), android.view.accessibility.AccessibilityManager.FLAG_CONTENT_TEXT or
                 android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS)?.toLong()?.coerceAtLeast(ms) ?: ms
     } catch (e: Exception) { ms }
 
-    /** "Remove animations" (or a 0 animator scale) is on. */
     private fun reducedMotion(): Boolean =
         !android.animation.ValueAnimator.areAnimatorsEnabled() ||
             android.provider.Settings.Global.getFloat(ctx.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
@@ -862,8 +842,7 @@ class IslandOverlay(
         if (!prefs.peek || input != null) return
         val a = IslandRepository.get(id) ?: return
         if (!isVisible(a) || hiddenByEnvironment() && a.kind != Kind.CALL) return
-        IslandDebug.lastPeek = "$id ${a.kind}" 
-        // Don't steal the island from something the user opened themselves (except calls).
+        IslandDebug.lastPeek = "$id ${a.kind}"
         if (expandedId != null && expandedId != id && stickyPeekId == null && a.kind != Kind.CALL) return
         expandedId = id
         haptic()
@@ -913,7 +892,6 @@ class IslandOverlay(
         collapse()
     }
 
-    /** A row in the "all activities" list: make it the island's activity and show its card. */
     override fun stackPick(id: String) {
         haptic()
         preferredId = id
@@ -933,10 +911,9 @@ class IslandOverlay(
         rescheduleCollapse()
     }
 
-    /** Resolve a saved tool id into what the tools grid shows. */
     private fun toolCell(id: String): ContentBinder.ToolCell? {
         if (id.startsWith(ModuleRegistry.TOOL_PREFIX)) {
-            val t = ModuleRegistry.tool(id) ?: return null // module not installed / approved / connected
+            val t = ModuleRegistry.tool(id) ?: return null
             return ContentBinder.ToolCell(id, t.label, t.icon?.constantState?.newDrawable()?.mutate() ?: t.icon, tint = true, active = false)
         }
         if (ToolCatalog.isApp(id)) {
@@ -954,7 +931,6 @@ class IslandOverlay(
         return ContentBinder.ToolCell(id, label, ContextCompat.getDrawable(ctx, d.icon), tint = true, active = active)
     }
 
-    /** Long-press a module tool: a card with that module's shortcuts and options (Open · Manage · Remove). */
     override fun toolLongPress(id: String) {
         if (!id.startsWith(ModuleRegistry.TOOL_PREFIX)) return
         val t = ModuleRegistry.tool(id) ?: return
@@ -1044,7 +1020,7 @@ class IslandOverlay(
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         collapse()
         if (!nm.isNotificationPolicyAccessGranted) {
-            flash("Allow Do Not Disturb access", "Find Dynamic Island in the list and switch it on")
+            flash("Allow Do Not Disturb access", "Find Left Island in the list and switch it on")
             launchIntent(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
             return
         }
@@ -1065,7 +1041,6 @@ class IslandOverlay(
         }.start()
     }
 
-    /** A short system-style glimpse in the island. */
     private fun flash(title: String, text: String) {
         val now = System.currentTimeMillis()
         IslandRepository.upsert(
@@ -1095,7 +1070,6 @@ class IslandOverlay(
         }.start()
     }
 
-    /** Called when the inbox changes (new notification, cleared…). */
     fun onInboxChanged() {
         if (expandedId == INBOX_ID && input == null) loadInbox()
         refreshUnread(force = true)
@@ -1119,7 +1093,6 @@ class IslandOverlay(
 
     private fun isLocked() = prefs.privacyLock && ctx.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
 
-    /** Start an activity from the overlay (works with Android 14+ background-start rules). */
     private fun launchIntent(intent: Intent) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val pi = PendingIntent.getActivity(ctx, intent.hashCode(), intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -1147,7 +1120,6 @@ class IslandOverlay(
         inputFor = forId
         expandedId = forId
         stickyPeekId = null
-        // Make the window focusable so the keyboard can type into it.
         params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
         params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
             WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
@@ -1169,7 +1141,6 @@ class IslandOverlay(
         onTap = { IslandRepository.remove(DIGEST_ID); launchIntent(Intent(ctx, com.ajit.dynamicisland.InboxActivity::class.java)) },
     )
 
-    /** Draws Catch Me Up's state as an island card while the island is the one showing it. */
     private var digestShown = false
     private val digestListener = com.ajit.dynamicisland.core.ai.CatchUp.Listener { st -> if (digestShown) renderDigest(st) }
 
@@ -1210,7 +1181,6 @@ class IslandOverlay(
             IslandRepository.upsert(digestCard("Unlock to Catch Up", "Your catch-up includes message text, so it's hidden on the lock screen.", emptyList(), true))
             expand(DIGEST_ID); return
         }
-        // Tapping again while it runs shows the running one; it never starts a second request.
         if (!cu.running) cu.start(ctx)
         if (!digestShown) { digestShown = true; cu.addListener(digestListener) } else renderDigest(cu.state)
         expand(DIGEST_ID)
@@ -1226,7 +1196,6 @@ class IslandOverlay(
     override fun suggestReplies(input: ContentBinder.InputState) {
         val (from, msg) = input.replyTo ?: return
         if (input.loading) return
-        // One AI request at a time: say what's running instead of queueing behind it.
         if (!com.ajit.dynamicisland.core.ai.AiGate.tryAcquire(REPLY_LABEL)) {
             android.widget.Toast.makeText(ctx, com.ajit.dynamicisland.core.ai.AiGate.busyMessage(), android.widget.Toast.LENGTH_SHORT).show()
             return
@@ -1250,7 +1219,6 @@ class IslandOverlay(
                 if (this.input === input) { binder.fillReplyChips(input, primary?.accent ?: com.ajit.dynamicisland.core.Colors.BLUE); android.widget.Toast.makeText(ctx, msg2, android.widget.Toast.LENGTH_SHORT).show() }
             },
         )
-        // Keep the island open while the model thinks.
         handler.removeCallbacks(collapseRunnable)
     }
 
@@ -1293,105 +1261,4 @@ class IslandOverlay(
         }
     }
 }
-```kotlin
-// ... existing code ...
-import android.media.AudioManager
-import android.os.PowerManager
-import android.provider.Settings
-// ... existing code ...
-    fun attach() {
-        if (attached) return
-        geo = computeGeo()
-        if (geo.isLeftCutout) {
-            // Asymmetric left-cutout layout: [camera hole gap] -> [icon/art] -> [title/info]
-            compactRow.addView(compactGap, LinearLayout.LayoutParams(geo.camGap, 1))
-            compactRow.addView(compactLeft, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            compactRow.addView(compactRight, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-        } else {
-            compactRow.addView(compactLeft, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-            compactRow.addView(compactGap, LinearLayout.LayoutParams(geo.camGap, 1))
-            compactRow.addView(compactRight, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-        }
-        pill.addView(compactRow, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-// ... existing code ...
-    private fun hiddenByEnvironment(): Boolean {
-        // Step aside automatically when Power Saving Mode is active to preserve standby battery.
-        val pm = ctx.getSystemService(PowerManager::class.java)
-        if (pm?.isPowerSaveMode == true) {
-            IslandDebug.hiddenReason = "power save mode"
-            return true
-        }
-        val landscape = ctx.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        if (landscape && prefs.hideLandscape) { IslandDebug.hiddenReason = "landscape"; return true }
-// ... existing code ...
-    private fun setBubble(a: IslandActivity?) {
-        val size = geo.compactH
-        if (a == null) {
-            bubble.isVisible = false; bubbleW = 0
-            (leftSpacer.layoutParams as LinearLayout.LayoutParams).width = 0
-        } else {
-            bubbleCircle.removeAllViews()
-            val inner = size - dp(10)
-            bubbleCircle.addView(binder.bubbleIcon(a, inner), FrameLayout.LayoutParams(inner, inner, Gravity.CENTER))
-            val badge = com.ajit.dynamicisland.core.IslandStack.badge(stack.hidden)
-            bubbleBadge.text = badge ?: ""
-            bubbleBadge.isVisible = badge != null
-            bubbleBadge.minWidth = dp(14)
-            bubbleBadge.setPadding(dp(3), 0, dp(3), 0)
-            bubble.contentDescription = com.ajit.dynamicisland.core.IslandStack.bubbleDescription(a.title, stack.hidden)
-            bubble.isVisible = true
-            (bubble.layoutParams as LinearLayout.LayoutParams).apply { width = size; height = size }
-            bubbleW = size + dp(6)
-            // On left-corner punch-holes, never push the pill away from the camera lens.
-            (leftSpacer.layoutParams as LinearLayout.LayoutParams).width = if (geo.isLeftCutout) 0 else bubbleW
-        }
-        leftSpacer.requestLayout()
-    }
-// ... existing code ...
-    private fun applyLook(a: IslandActivity?, idle: Boolean = false) {
-        if (idle) {
-            // Must match the camera hole exactly: pure opaque black (or red while calibrating).
-            pillBg.setColor(if (prefs.calibrate) 0xCCFF3B30.toInt() else Color.BLACK)
-            pillBg.setStroke(0, Color.TRANSPARENT)
-            return
-        }
-        val p = palette
-        val alpha = (255 * prefs.opacity * p.bgAlpha).roundToInt().coerceIn(40, 255)
-        val col = (alpha shl 24) or (p.bg and 0x00FFFFFF)
-        pillBg.setColor(col)
-        when {
-            a?.kind == Kind.MEDIA -> pillBg.setStroke(dp(1.5f), (a.accent and 0x00FFFFFF) or (0xCC shl 24))
-            prefs.outline -> pillBg.setStroke(dp(1.5f), ((a?.accent ?: p.fg) and 0x00FFFFFF) or (0x99 shl 24))
-            p.stroke != 0 -> pillBg.setStroke(dp(1f), p.stroke)
-            // Subtle 1dp glass rim so the pill stands out cleanly on PLS LCD screens.
-            else -> pillBg.setStroke(dp(1f), 0x26FFFFFF)
-        }
-        (bubbleCircle.background as? GradientDrawable)?.setColor(col)
-    }
-// ... existing code ...
-        animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            // Snappy 280 ms curve tuned for 60Hz Exynos 850 + 0.5x animation scale.
-            duration = (280 / prefs.animSpeed).roundToInt().toLong()
-            interpolator = android.view.animation.DecelerateInterpolator()
-            addUpdateListener {
-// ... existing code ...
-    private val gestures = object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent) = true
-
-        override fun onDoubleTap(e: MotionEvent): Boolean {
-            val act = primary
-            if (mode == Mode.COMPACT && act?.kind == Kind.MEDIA) {
-                media(act, ContentBinder.MediaCmd.TOGGLE)
-                return true
-            }
-            return false
-        }
-
-        override fun onSingleTapUp(e: MotionEvent): Boolean {
-// ... existing code ...
-    private fun rescheduleCollapse(ms: Long = 15_000) {
-        handler.removeCallbacks(collapseRunnable)
-        handler.postDelayed(collapseRunnable, a11yTimeout(ms))
-    }
-// ... existing code ...
 ```
